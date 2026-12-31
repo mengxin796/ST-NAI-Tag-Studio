@@ -1,0 +1,12 @@
+{
+  "display_name": "NAI 串工坊 (V4.5/V5 · 柏宝绘配套)",
+  "loading_order": 110,
+  "requires": [],
+  "optional": [],
+  "js": "index.js",
+  "css": "style.css",
+  "author": "mengxin796",
+  "version": "1.0.0",
+  "homePage": "https://github.com/mengxin796/ST-NAI-Tag-Studio",
+  "auto_update": true
+}
