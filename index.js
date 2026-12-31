@@ -208,45 +208,79 @@ async function writeArtistToBaiBai(artistNameInput, artistPrompt, qualityPrompt,
 
   bb.nai.artistPresets.push(preset);
 
-  const plan = getActiveBaiBaiPlan(bb);
-  if (activateInPlan && plan) {
-    plan.artistId = id;
-  }
-
   if (typeof ctx.saveSettingsDebounced === 'function') {
     ctx.saveSettingsDebounced();
   }
-  return { preset, plan, hasCover: !!previewPath, coverWarning };
+  return { preset, hasCover: !!previewPath, coverWarning };
 }
 
-function writeSamplingToBaiBai(result) {
+function createNewBaiBaiPlan(result, planNameInput, artistId = '') {
   const found = getBaiBaiSettings();
   if (!found) {
     notify('未检测到柏宝绘（ST-BaiBai-Image）配置', 'error');
     return null;
   }
   const { ctx, bb } = found;
-  const plan = getActiveBaiBaiPlan(bb);
-  if (!plan) {
-    notify('未找到柏宝绘的 NAI 出图方案', 'error');
-    return null;
-  }
+  if (!Array.isArray(bb.nai.plans)) bb.nai.plans = [];
+  const basePlan = getActiveBaiBaiPlan(bb);
 
   const rp = result.rawParams || {};
-  plan.model = result.baibaiModelId;
-  if (rp.sampler) plan.sampler = rp.sampler;
-  if (rp.noiseSchedule) plan.noiseSchedule = rp.noiseSchedule;
-  if (Number.isFinite(rp.steps) && rp.steps > 0) plan.steps = rp.steps;
-  if (Number.isFinite(rp.scale) && rp.scale >= 0) plan.scale = rp.scale;
-  if (Number.isFinite(rp.cfgRescale) && rp.cfgRescale >= 0) plan.cfgRescale = rp.cfgRescale;
-  // 导入时种子默认设为 0（每次随机）
-  plan.seed = 0;
-  if (typeof rp.varietyBoost === 'boolean') plan.varietyBoost = rp.varietyBoost;
+  const modelTag = result.targetModel === 'v5' ? 'V5' : 'V4.5';
+  const baseName =
+    (planNameInput || '').trim() ||
+    (result.firstArtistName ? `${result.firstArtistName} (${modelTag})` : '') ||
+    (state.fileName ? `${state.fileName.replace(/\.[^.]+$/, '')} (${modelTag})` : '') ||
+    `导入方案_${modelTag}_${new Date().toLocaleTimeString('zh-CN', { hour12: false })}`;
+
+  const newPlan = {
+    id: `nplan_${Date.now()}_${Math.floor(Math.random() * 1000)}`,
+    name: baseName,
+    endpointId: (basePlan && basePlan.endpointId) || 'nep_official',
+    promptSetId: (basePlan && basePlan.promptSetId) || 'builtin_nai',
+    model: result.baibaiModelId,
+    artistId: artistId || (basePlan && basePlan.artistId) || '',
+    qualityTags: '',
+    undesiredContent: '',
+    sampler: rp.sampler || (basePlan && basePlan.sampler) || 'k_euler',
+    steps: Number.isFinite(rp.steps) && rp.steps > 0 ? rp.steps : (basePlan && basePlan.steps) || 28,
+    scale: Number.isFinite(rp.scale) && rp.scale >= 0 ? rp.scale : (basePlan && basePlan.scale) ?? 5.5,
+    cfgRescale:
+      Number.isFinite(rp.cfgRescale) && rp.cfgRescale >= 0
+        ? rp.cfgRescale
+        : (basePlan && basePlan.cfgRescale) ?? 0,
+    noiseSchedule: rp.noiseSchedule || (basePlan && basePlan.noiseSchedule) || 'karras',
+    // 导入时种子默认设为 0（每次随机）
+    seed: 0,
+    varietyBoost:
+      typeof rp.varietyBoost === 'boolean'
+        ? rp.varietyBoost
+        : basePlan && typeof basePlan.varietyBoost === 'boolean'
+          ? basePlan.varietyBoost
+          : true,
+    normalizeRefStrength:
+      basePlan && typeof basePlan.normalizeRefStrength === 'boolean' ? basePlan.normalizeRefStrength : true,
+    vibeIds: [],
+    usePreciseRefs:
+      basePlan && typeof basePlan.usePreciseRefs === 'boolean' ? basePlan.usePreciseRefs : true,
+    naturalLanguage:
+      result.targetModel === 'v5'
+        ? basePlan && typeof basePlan.naturalLanguage === 'boolean'
+          ? basePlan.naturalLanguage
+          : true
+        : false,
+    orientationLock: (basePlan && basePlan.orientationLock) || 'auto',
+    castMode: (basePlan && basePlan.castMode) || 'auto',
+    portraitSize: (basePlan && basePlan.portraitSize) || { width: 832, height: 1216 },
+    landscapeSize: (basePlan && basePlan.landscapeSize) || { width: 1216, height: 832 },
+  };
+
+  bb.nai.plans.push(newPlan);
+  bb.nai.activePlanId = newPlan.id;
 
   if (typeof ctx.saveSettingsDebounced === 'function') {
     ctx.saveSettingsDebounced();
   }
-  return plan;
+  return newPlan;
 }
 
 // ---------------- UI Builder ----------------
@@ -306,13 +340,13 @@ function buildHtml() {
             <button type="button" id="ntsReloadPage" class="nts-btn">刷新同步界面</button>
           </div>
           <div id="ntsBaiBaiStatus" class="nts-baibai-status">正在检测柏宝绘状态…</div>
-          <input id="ntsArtistName" class="nts-input" type="text" placeholder="画师串名称（留空则自动用首位画师名或图片名）" />
+          <input id="ntsArtistName" class="nts-input" type="text" placeholder="名称（留空则自动用首位画师名或图片名，同时用于画师串/新方案）" />
           <div class="nts-row">
-            <button type="button" id="ntsWriteAll" class="nts-btn baibai">一键写入画师库 + 采样参数</button>
+            <button type="button" id="ntsWriteAll" class="nts-btn baibai">导入画师库 + 新建方案并启用</button>
           </div>
           <div class="nts-row">
-            <button type="button" id="ntsWriteArtist" class="nts-btn" style="flex:1;">仅存入画师串库并启用</button>
-            <button type="button" id="ntsWriteParams" class="nts-btn" style="flex:1;">仅写入当前方案采样</button>
+            <button type="button" id="ntsWriteArtist" class="nts-btn" style="flex:1;">仅导入画师串库（不启用）</button>
+            <button type="button" id="ntsWriteParams" class="nts-btn" style="flex:1;">仅新建方案并启用</button>
           </div>
         </div>
 
@@ -645,13 +679,12 @@ function initExtensionUI() {
         artistNameInput.value,
         artistOut.value,
         state.lastResult ? state.lastResult.qualityOnlyStr : '',
-        ucOut.value,
-        true
+        ucOut.value
       );
       if (res) {
         refreshBaiBaiStatus();
-        const coverTip = res.hasCover ? '（已连带上传封面图）' : res.coverWarning ? `（封面未上传：${res.coverWarning}）` : '';
-        notify(`已存入柏宝绘画师库「${res.preset.name}」${coverTip}，点右上角刷新同步面板`, 'success');
+        const coverTip = res.hasCover ? '（含封面图）' : res.coverWarning ? `（封面未上传：${res.coverWarning}）` : '';
+        notify(`已导入柏宝绘画师库「${res.preset.name}」${coverTip}，未改动现有方案`, 'success');
       }
     } finally {
       btn.disabled = false;
@@ -660,10 +693,10 @@ function initExtensionUI() {
 
   $('#ntsWriteParams').addEventListener('click', () => {
     if (!state.lastResult) return;
-    const plan = writeSamplingToBaiBai(state.lastResult);
+    const plan = createNewBaiBaiPlan(state.lastResult, artistNameInput.value, '');
     if (plan) {
       refreshBaiBaiStatus();
-      notify(`已将 ${state.targetModel.toUpperCase()} 与采样参数（种子默认 0）写入柏宝绘方案「${plan.name}」`, 'success');
+      notify(`已新建并启用柏宝绘方案「${plan.name}」（种子默认 0，未改动原方案）`, 'success');
     }
   });
 
@@ -676,14 +709,14 @@ function initExtensionUI() {
         artistNameInput.value,
         artistOut.value,
         state.lastResult.qualityOnlyStr,
-        ucOut.value,
-        true
+        ucOut.value
       );
-      const plan = writeSamplingToBaiBai(state.lastResult);
+      const newArtistId = artRes && artRes.preset ? artRes.preset.id : '';
+      const plan = createNewBaiBaiPlan(state.lastResult, artistNameInput.value, newArtistId);
       if (artRes || plan) {
         refreshBaiBaiStatus();
-        const coverTip = artRes && artRes.hasCover ? '（含封面图，种子已设为 0）' : '（种子已设为 0）';
-        notify(`已一键写入柏宝绘画师库与当前方案采样参数${coverTip}！点击「刷新同步界面」即可生效`, 'success');
+        const coverTip = artRes && artRes.hasCover ? '含封面图，' : '';
+        notify(`已导入画师库并新建启用方案「${plan ? plan.name : ''}」（${coverTip}种子默认 0，未改动原方案）！点「刷新同步界面」生效`, 'success');
       }
     } finally {
       btn.disabled = false;
