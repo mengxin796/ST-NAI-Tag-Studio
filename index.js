@@ -2,6 +2,8 @@ import { extractImageMetadata, parseRawTextInput, convertPromptData } from './pa
 
 const EXTENSION_ID = 'st-nai-tag-studio';
 const BAIBAI_KEY = 'baibai_image';
+const ARTIST_PREVIEW_FOLDER = '柏宝绘_画师串';
+const PREVIEW_MAX_EDGE = 512;
 
 const PARAM_SUBTITLES = {
   Scale: '提示词相关性',
@@ -23,6 +25,7 @@ const state = {
   parsedSource: { positive: '', negative: '', characters: [], params: {}, rawParams: {} },
   lastResult: null,
   previewUrl: null,
+  importedFile: null,
   fileName: '',
 };
 
@@ -92,7 +95,7 @@ async function copyText(text, badgeEl, toastMsg = '已复制') {
   return ok;
 }
 
-// ---------------- 柏宝绘 (ST-BaiBai-Image) 一键写入 ----------------
+// ---------------- 柏宝绘 (ST-BaiBai-Image) 一键写入 + 封面上传 ----------------
 
 function getBaiBaiSettings() {
   const ctx = getSTContext();
@@ -108,7 +111,58 @@ function getActiveBaiBaiPlan(bb) {
   return plans.find((p) => p.id === bb.nai.activePlanId) || plans[0];
 }
 
-function writeArtistToBaiBai(artistNameInput, artistPrompt, qualityPrompt, negativePrompt, activateInPlan) {
+async function makeJpegThumbnailBase64(file, maxEdge = PREVIEW_MAX_EDGE) {
+  const url = URL.createObjectURL(file);
+  try {
+    const img = await new Promise((resolve, reject) => {
+      const el = new Image();
+      el.onload = () => resolve(el);
+      el.onerror = () => reject(new Error('封面图读取失败'));
+      el.src = url;
+    });
+    const w = img.naturalWidth || img.width;
+    const h = img.naturalHeight || img.height;
+    const scale = Math.min(1, maxEdge / Math.max(w, h));
+    const tw = Math.max(1, Math.round(w * scale));
+    const th = Math.max(1, Math.round(h * scale));
+
+    const canvas = document.createElement('canvas');
+    canvas.width = tw;
+    canvas.height = th;
+    const ctx2d = canvas.getContext('2d');
+    ctx2d.fillStyle = '#000';
+    ctx2d.fillRect(0, 0, tw, th);
+    ctx2d.drawImage(img, 0, 0, tw, th);
+
+    const dataUrl = canvas.toDataURL('image/jpeg', 0.86);
+    const comma = dataUrl.indexOf(',');
+    return comma >= 0 ? dataUrl.slice(comma + 1) : dataUrl;
+  } finally {
+    URL.revokeObjectURL(url);
+  }
+}
+
+async function uploadArtistCoverToST(ctx, presetId, file) {
+  if (!file || !ctx || typeof ctx.getRequestHeaders !== 'function') return '';
+  const base64 = await makeJpegThumbnailBase64(file, PREVIEW_MAX_EDGE);
+  const res = await fetch('/api/images/upload', {
+    method: 'POST',
+    headers: ctx.getRequestHeaders(),
+    body: JSON.stringify({
+      image: base64,
+      format: 'jpg',
+      ch_name: ARTIST_PREVIEW_FOLDER,
+      filename: presetId,
+    }),
+  });
+  if (!res.ok) {
+    throw new Error(`封面上传失败 (${res.status})`);
+  }
+  const data = await res.json();
+  return typeof data.path === 'string' ? data.path : '';
+}
+
+async function writeArtistToBaiBai(artistNameInput, artistPrompt, qualityPrompt, negativePrompt, activateInPlan) {
   const found = getBaiBaiSettings();
   if (!found) {
     notify('未检测到柏宝绘（ST-BaiBai-Image）配置，请确认已安装并打开过一次柏宝绘设置', 'error');
@@ -132,12 +186,24 @@ function writeArtistToBaiBai(artistNameInput, artistPrompt, qualityPrompt, negat
     `导入画风_${new Date().toLocaleTimeString('zh-CN', { hour12: false })}`;
 
   const id = `art_${Date.now()}_${Math.floor(Math.random() * 1000)}`;
+  let previewPath = '';
+  let coverWarning = '';
+
+  if (state.importedFile) {
+    try {
+      previewPath = await uploadArtistCoverToST(ctx, id, state.importedFile);
+    } catch (err) {
+      coverWarning = err && err.message ? err.message : '封面上传失败';
+    }
+  }
+
   const preset = {
     id,
     name,
     prompt: cleanPrompt,
     quality: cleanQuality,
     negative: cleanNeg,
+    ...(previewPath ? { previewPath } : {}),
   };
 
   bb.nai.artistPresets.push(preset);
@@ -150,7 +216,7 @@ function writeArtistToBaiBai(artistNameInput, artistPrompt, qualityPrompt, negat
   if (typeof ctx.saveSettingsDebounced === 'function') {
     ctx.saveSettingsDebounced();
   }
-  return { preset, plan };
+  return { preset, plan, hasCover: !!previewPath, coverWarning };
 }
 
 function writeSamplingToBaiBai(result) {
@@ -173,7 +239,8 @@ function writeSamplingToBaiBai(result) {
   if (Number.isFinite(rp.steps) && rp.steps > 0) plan.steps = rp.steps;
   if (Number.isFinite(rp.scale) && rp.scale >= 0) plan.scale = rp.scale;
   if (Number.isFinite(rp.cfgRescale) && rp.cfgRescale >= 0) plan.cfgRescale = rp.cfgRescale;
-  if (Number.isFinite(rp.seed) && rp.seed >= 0) plan.seed = rp.seed;
+  // 导入时种子默认设为 0（每次随机）
+  plan.seed = 0;
   if (typeof rp.varietyBoost === 'boolean') plan.varietyBoost = rp.varietyBoost;
 
   if (typeof ctx.saveSettingsDebounced === 'function') {
@@ -471,6 +538,7 @@ function initExtensionUI() {
     e.target.value = '';
     if (!file) return;
 
+    state.importedFile = file;
     state.fileName = file.name;
     if (state.previewUrl) URL.revokeObjectURL(state.previewUrl);
     state.previewUrl = URL.createObjectURL(file);
@@ -482,8 +550,8 @@ function initExtensionUI() {
     try {
       const meta = await extractImageMetadata(file);
       if (meta.sourceType === 'none') {
-        previewMeta.textContent = '未检测到元数据（可能已被压缩或截图）';
-        notify('未检测到原图元数据，请选未压缩 PNG', 'warning');
+        previewMeta.textContent = '未检测到元数据（仍可作为封面图使用）';
+        notify('未检测到原图元数据，请选未压缩 PNG（当前图仍可作为封面）', 'warning');
         return;
       }
       state.parsedSource = {
@@ -494,7 +562,7 @@ function initExtensionUI() {
         rawParams: meta.rawParams || {},
       };
       rawInput.value = meta.positive;
-      previewMeta.textContent = `已提取：${meta.sourceType}`;
+      previewMeta.textContent = `已提取：${meta.sourceType}（写入柏宝绘时自动带封面）`;
       render();
       notify(`已提取 ${meta.sourceType}`, 'success');
     } catch (err) {
@@ -505,6 +573,7 @@ function initExtensionUI() {
   $('#ntsClearImg').addEventListener('click', () => {
     if (state.previewUrl) URL.revokeObjectURL(state.previewUrl);
     state.previewUrl = null;
+    state.importedFile = null;
     state.fileName = '';
     preview.classList.add('nts-hidden');
   });
@@ -527,6 +596,10 @@ function initExtensionUI() {
   $('#ntsBtnClear').addEventListener('click', () => {
     rawInput.value = '';
     artistNameInput.value = '';
+    if (state.previewUrl) URL.revokeObjectURL(state.previewUrl);
+    state.previewUrl = null;
+    state.importedFile = null;
+    state.fileName = '';
     state.parsedSource = { positive: '', negative: '', characters: [], params: {}, rawParams: {} };
     preview.classList.add('nts-hidden');
     render();
@@ -564,17 +637,24 @@ function initExtensionUI() {
   });
 
   // 柏宝绘一键写入 buttons
-  $('#ntsWriteArtist').addEventListener('click', () => {
-    const res = writeArtistToBaiBai(
-      artistNameInput.value,
-      artistOut.value,
-      state.lastResult ? state.lastResult.qualityOnlyStr : '',
-      ucOut.value,
-      true
-    );
-    if (res) {
-      refreshBaiBaiStatus();
-      notify(`已存入柏宝绘画师库「${res.preset.name}」并设为当前画师（点右上角刷新同步面板）`, 'success');
+  $('#ntsWriteArtist').addEventListener('click', async (e) => {
+    const btn = e.currentTarget;
+    btn.disabled = true;
+    try {
+      const res = await writeArtistToBaiBai(
+        artistNameInput.value,
+        artistOut.value,
+        state.lastResult ? state.lastResult.qualityOnlyStr : '',
+        ucOut.value,
+        true
+      );
+      if (res) {
+        refreshBaiBaiStatus();
+        const coverTip = res.hasCover ? '（已连带上传封面图）' : res.coverWarning ? `（封面未上传：${res.coverWarning}）` : '';
+        notify(`已存入柏宝绘画师库「${res.preset.name}」${coverTip}，点右上角刷新同步面板`, 'success');
+      }
+    } finally {
+      btn.disabled = false;
     }
   });
 
@@ -583,23 +663,30 @@ function initExtensionUI() {
     const plan = writeSamplingToBaiBai(state.lastResult);
     if (plan) {
       refreshBaiBaiStatus();
-      notify(`已将 ${state.targetModel.toUpperCase()} 与采样参数写入柏宝绘方案「${plan.name}」（刷新页面后面板同步）`, 'success');
+      notify(`已将 ${state.targetModel.toUpperCase()} 与采样参数（种子默认 0）写入柏宝绘方案「${plan.name}」`, 'success');
     }
   });
 
-  $('#ntsWriteAll').addEventListener('click', () => {
+  $('#ntsWriteAll').addEventListener('click', async (e) => {
     if (!state.lastResult) return;
-    const artRes = writeArtistToBaiBai(
-      artistNameInput.value,
-      artistOut.value,
-      state.lastResult.qualityOnlyStr,
-      ucOut.value,
-      true
-    );
-    const plan = writeSamplingToBaiBai(state.lastResult);
-    if (artRes || plan) {
-      refreshBaiBaiStatus();
-      notify('已一键写入柏宝绘画师库与当前方案采样参数！点击「刷新同步界面」即可生效', 'success');
+    const btn = e.currentTarget;
+    btn.disabled = true;
+    try {
+      const artRes = await writeArtistToBaiBai(
+        artistNameInput.value,
+        artistOut.value,
+        state.lastResult.qualityOnlyStr,
+        ucOut.value,
+        true
+      );
+      const plan = writeSamplingToBaiBai(state.lastResult);
+      if (artRes || plan) {
+        refreshBaiBaiStatus();
+        const coverTip = artRes && artRes.hasCover ? '（含封面图，种子已设为 0）' : '（种子已设为 0）';
+        notify(`已一键写入柏宝绘画师库与当前方案采样参数${coverTip}！点击「刷新同步界面」即可生效`, 'success');
+      }
+    } finally {
+      btn.disabled = false;
     }
   });
 
