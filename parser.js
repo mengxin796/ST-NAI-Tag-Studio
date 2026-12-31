@@ -323,8 +323,8 @@ function normalizeNaiMetadata(meta, extra = {}) {
       rawParams.cfgRescale = Number(commentObj.cfg_rescale);
     }
     if (commentObj.seed !== undefined) {
-      params['种子'] = '0';
-      rawParams.seed = 0;
+      params['种子'] = String(commentObj.seed);
+      rawParams.seed = Number(commentObj.seed);
     }
 
     const hasVarietyBoost =
@@ -408,8 +408,8 @@ function parseSdParametersText(text, extra = {}) {
           params['Scale'] = v;
           rawParams.scale = Number(v);
         } else if (lk === 'seed') {
-          params['种子'] = '0';
-          rawParams.seed = 0;
+          params['种子'] = v;
+          rawParams.seed = Number(v);
         } else if (lk === 'size') {
           params['分辨率'] = v;
         } else if (lk === 'model') {
